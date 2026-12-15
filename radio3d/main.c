@@ -33,10 +33,10 @@ PAPP_MANIFEST(.id = APP_ID, .name = "Radio 3D", .version = PAPP_APP_VERSION, .ma
 
 #define BAR_Y     392                /* bottom control bar */
 #define CTL_Y     436
-#define EXIT_X    764
+#define EXIT_X    36                 /* top left, far from the volume (top right) */
 #define EXIT_Y    36
-#define VOL_X0    560
-#define VOL_X1    690
+#define VOL_X0    608
+#define VOL_X1    738
 #define VOL_Y     36
 #define LIST_X0   400
 #define LIST_X1   792
@@ -276,7 +276,7 @@ static const char *state_text(const player_status_t *ps)
 #define WX_X1     760
 #define WX_Y0     72
 #define WX_Y1     384
-#define WX_TOP_X0 166                /* the header readout (a tap opens the panel) */
+#define WX_TOP_X0 220                /* the header readout (a tap opens the panel) */
 #define WX_TOP_X1 (VOL_X0 - 50)
 #define KB_Y0     120                /* the keyboard panel */
 #define KB_KEY_H  58
@@ -571,10 +571,10 @@ static void draw_top(canvas_t *c, const player_status_t *ps)
     if (papp_local_time(&dt)) {
         char clk[8];
         snprintf(clk, sizeof(clk), "%02d:%02d", dt.hour, dt.minute);
-        text_draw_shadow(c, &font_l, 22, 48, 0, ALIGN_LEFT, clk, C_TEXT);
+        text_draw_shadow(c, &font_l, 76, 48, 0, ALIGN_LEFT, clk, C_TEXT);
     }
     net_state_t ns = net_state();
-    icon(c, &icon_m, 138, 37, ICO_WIFI, ns == NET_UP ? C_TEXT : ns == NET_DOWN ? C_RED : C_DIM);
+    icon(c, &icon_m, 192, 37, ICO_WIFI, ns == NET_UP ? C_TEXT : ns == NET_DOWN ? C_RED : C_DIM);
     draw_weather_top(c);
 
     /* volume */
@@ -778,7 +778,7 @@ static void draw_overlay(canvas_t *c, const player_status_t *ps)
 static int hit_test(int x, int y)
 {
     float dx = x - EXIT_X, dy = y - EXIT_Y;
-    if (dx * dx + dy * dy < 36 * 36)
+    if (dx * dx + dy * dy < 32 * 32)
         return HIT_EXIT;
     if (s_kb_open)
         return HIT_KB;

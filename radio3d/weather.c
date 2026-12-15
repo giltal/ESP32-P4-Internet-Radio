@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Weather from Open-Meteo (free, no key): current conditions and a 6-day forecast for one
  * place. The place is found by a city search (OpenStreetMap Nominatim, Open-Meteo geocoding
  * as the fallback) and kept in weather.txt; the default is Tel Aviv. Ported from the
@@ -293,16 +293,47 @@ static void do_search(const char *query)
     url_encode(q, enc, sizeof(enc));
     set_status("מחפש…");
 
+    /* Nominatim (OpenStreetMap) knows every Israeli town, but it is HTTPS only and a TLS
+     * session needs internal SRAM a playing stream (often HTTPS itself) leaves too little of.
+     * Then Open-Meteo (plain HTTP, GeoNames: big places, some Hebrew names missing) goes
+     * first, and only if it has nothing the stream pauses for the few seconds the
+     * Nominatim request takes. */
     place_t p = { 0 };
-    int r = -1;
-    if (papp_mem_free_size(PAPP_MEM_FAST) >= TLS_SRAM)
-        r = search_nominatim(enc, &p);
-    if (r != 1 && !s_quit) {
-        int r2 = search_open_meteo(enc, "he", &p);
-        if (r2 != 1 && !s_quit)
-            r2 = search_open_meteo(enc, "en", &p);
-        r = r2 == 1 ? 1 : (r == -1 && r2 == -1) ? -1 : 0;
+    int r = -1, r_om = -2;
+    bool tls = papp_mem_free_size(PAPP_MEM_FAST) >= TLS_SRAM;
+    if (!tls) {
+        r_om = search_open_meteo(enc, "he", &p);
+        if (r_om != 1 && !s_quit)
+            r_om = search_open_meteo(enc, "en", &p);
     }
+    if (r_om != 1 && !s_quit) {
+        player_status_t ps;
+        player_get_status(&ps);
+        bool resume = false;
+        if (!tls && ps.state != PLAYER_STOPPED && ps.state != PLAYER_ERROR) {
+            papp_log("radio3d: city search pauses the stream for TLS\n");
+            player_stop();
+            resume = true;
+            for (int t = 0; t < 4000 && !s_quit && papp_mem_free_size(PAPP_MEM_FAST) < TLS_SRAM; t += 100)
+                papp_delay_ms(100);
+        }
+        size_t fr = papp_mem_free_size(PAPP_MEM_FAST);
+        if (fr >= TLS_SRAM || resume)        /* paused: as free as it gets */
+            r = search_nominatim(enc, &p);
+        papp_log("radio3d: city search '%s': open-meteo %d, nominatim %d (sram %u%s)\n",
+                 q, r_om, fr >= TLS_SRAM || resume ? r : -9, (unsigned)fr, resume ? ", stream paused" : "");
+        if (resume && !s_quit)
+            player_play(&ps.station);
+        if (r != 1 && tls && !s_quit) {
+            r_om = search_open_meteo(enc, "he", &p);
+            if (r_om != 1 && !s_quit)
+                r_om = search_open_meteo(enc, "en", &p);
+        }
+    }
+    if (r_om == 1)
+        r = 1;
+    else if (r != 1)
+        r = (r == -1 && r_om != 0) ? -1 : 0;
     if (r != 1) {
         set_status(r == -1 ? "אין חיבור לשירות החיפוש" : "העיר לא נמצאה");
         papp_log("radio3d: city search '%s': %s\n", q, r == -1 ? "unreachable" : "not found");
