@@ -31,6 +31,12 @@ sources += helix
 sources += papp_common.engine_sources()
 
 per_file = papp_common.engine_cflags()
+# e3d takes spare internal SRAM for its triangle lists while more than E3D_SRAM_RESERVE is free and
+# keeps it; the default 40 KB leaves too little for Wi-Fi buffers plus a second TLS session (song
+# titles, weather search) next to the stream's own, and the stream stalls
+for f in papp_common.engine_sources():
+    if os.path.basename(f) == "e3d_render.c":
+        per_file[f] = per_file.get(f, []) + ["-DE3D_SRAM_RESERVE=(96*1024)"]
 for f in helix:                      # Helix picks its portable C path for ESP targets
     per_file[f] = ["-DESP_PLATFORM", "-DUSE_DEFAULT_STDLIB", "-Wno-unused-but-set-variable", "-Wno-unused-variable"]
 

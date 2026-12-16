@@ -13,6 +13,7 @@
 #define MAX_POLL_MS    120000
 #define BLOCKED_MIN_MS 60000
 #define BLOCKED_MAX_MS (15 * 60 * 1000)
+#define NP_TLS_SRAM    (56 * 1024)   /* free internal SRAM a request needs, with room to spare */
 
 static const struct {
     const char *mount;
@@ -111,14 +112,20 @@ static int nowplaying_thread(void *arg)
             continue;
         int64_t now = papp_time_us();
         if (gen != seen) {
-            /* soon after a station change, but at least 30 s after the last request */
+            /* 10 s after a station change, once the stream's own TLS connection is up (two at once
+             * starve the Wi-Fi buffers), and at least 30 s after the last request */
             seen = gen;
-            next_us = now + 2000000 > last_req_us + 30000000LL ? now + 2000000 : last_req_us + 30000000LL;
+            next_us = now + 10000000LL > last_req_us + 30000000LL ? now + 10000000LL : last_req_us + 30000000LL;
             if (s_blocked_ms)
                 next_us = last_req_us + (int64_t)s_blocked_ms * 1000;
         }
         if (now < next_us)
             continue;
+        if (papp_mem_free_size(PAPP_MEM_FAST) < NP_TLS_SRAM) {
+            /* a second TLS session now would starve the Wi-Fi buffers and stall the stream */
+            next_us = now + 10000000LL;
+            continue;
+        }
         last_req_us = now;
         uint32_t wait = poll_kan(channel, url);
         next_us = papp_time_us() + (int64_t)wait * 1000;
