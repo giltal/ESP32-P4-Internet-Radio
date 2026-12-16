@@ -45,6 +45,9 @@ extern const font_t icon_xl;                           /* the weather icons only
 #define ICO_DROP    "\xEF\x81\x83"
 #define ICO_WIND    "\xEF\x9C\xAE"
 #define ICO_PIN     "\xEF\x8F\x85"
+#define ICO_GLOBE   "\xEF\x82\xAC"
+#define ICO_BACK    "\xEF\x81\x93"   /* chevron left */
+#define ICO_FWD     "\xEF\x81\x94"   /* chevron right */
 
 typedef struct {
     uint16_t *px;

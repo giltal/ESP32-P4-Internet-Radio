@@ -23,6 +23,11 @@
 #define SCREEN_W  800
 #define SCREEN_H  480
 
+/* The region: Israel (Hebrew screens, Israeli stations) or International (English screens,
+ * one country's stations or the worldwide favourites). Set in main.c from region.txt. */
+extern volatile bool g_en;
+#define TR(he, en) (g_en ? (en) : (he))
+
 /* ── stations ─────────────────────────────────────────────────────────── */
 
 typedef struct {
@@ -32,11 +37,21 @@ typedef struct {
     uint16_t bitrate;       /* kbps, 0 = unknown */
 } station_t;
 
-typedef enum { LIST_FAVORITES = 0, LIST_ALL = 1 } station_list_t;
+/* ALL: the chosen country's (or the world's) most popular stations; FOUND: a genre or a search */
+typedef enum { LIST_FAVORITES = 0, LIST_ALL = 1, LIST_FOUND = 2 } station_list_t;
+
+#define COUNTRY_WORLD "WW"                  /* the country code that means worldwide */
 
 void   stations_init(void);
-void   stations_load(void);                 /* cached lists from the SD card */
+void   stations_load(const char *cc);       /* favourites and the country's cached list */
+void   stations_set_country(const char *cc);   /* swaps LIST_ALL to that country's cache */
+const char *stations_country(void);         /* "IL", "DE", ... or COUNTRY_WORLD */
 void   stations_refresh(void);              /* download (blocking; call from a worker) */
+/* Genre (tag) or name search into LIST_FOUND: the country first, the world added when it
+ * has few (blocking; call from a worker). label is what the list shows as its title. */
+void   stations_search(const char *tag, const char *name, const char *label);
+void   stations_found_label(char *buf, size_t len);
+bool   stations_searching(void);
 void   stations_free(void);                 /* at exit, after the threads have ended */
 void   stations_cancel(void);               /* a refresh under way ends after its current request */
 bool   stations_busy(void);
@@ -47,6 +62,19 @@ bool   stations_is_favorite(const station_t *st);
 void   stations_set_favorite(const station_t *st, bool fav);
 void   stations_status(char *buf, size_t len);
 uint32_t stations_revision(void);          /* changes when a list or the status changes */
+
+/* Countries in the directory, most stations first (cached on the card) */
+typedef struct {
+    char name[40];          /* English */
+    char cc[4];             /* ISO 3166-1 alpha-2 */
+    uint16_t stations;
+} country_t;
+
+void   countries_refresh(void);             /* download (blocking; call from a worker) */
+size_t countries_count(void);
+bool   countries_get(size_t index, country_t *out);
+bool   countries_busy(void);
+const char *country_name(const char *cc);   /* a known country's name, else cc */
 
 /* ── player ───────────────────────────────────────────────────────────── */
 
@@ -142,6 +170,7 @@ net_state_t net_state(void);
 void net_set_state(net_state_t s);
 /* GET a URL into a 0-terminated malloc'd buffer (at most max bytes); NULL on failure */
 char *http_get(const char *url, const char *headers, size_t max, size_t *len, int *status);
+void  url_encode(const char *in, char *out, size_t cap);    /* for a query parameter */
 
 typedef struct stream stream_t;
 /* Open an audio stream (follows redirects, sends Icy-MetaData). status = HTTP status or PAPP_E_* */

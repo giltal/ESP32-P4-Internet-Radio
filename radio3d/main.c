@@ -2,11 +2,14 @@
  * Radio 3D — the ESP32-P4 Internet Radio as a launcher app, drawn with the e3d engine.
  *
  * Touch: the buttons; swipe the records or tap a side record to change station; drag the
- * volume bar; the list button opens the station list (drag to scroll, tap to play).
+ * volume bar; the list button opens the station list (drag to scroll, tap to play): tabs for
+ * favourites, the country's stations (its header row picks the region / country) and genres
+ * (with a search by name).
  * The weather in the top bar opens the forecast, where "search city" brings up a Hebrew /
  * English keyboard.
  * Pad: LEFT / RIGHT station, A play / stop, Y pause, X favourite, L1 / R1 volume,
- * START list (UP / DOWN / A / LEFT-RIGHT tabs), UP weather (A search, X refresh),
+ * START list (UP / DOWN / A / LEFT-RIGHT tabs, UP past the top: the header row), UP weather
+ * (A search, X refresh),
  * B closes what is open or exits.
  */
 #include "app.h"
@@ -47,11 +50,32 @@ PAPP_MANIFEST(.id = APP_ID, .name = "Radio 3D", .version = PAPP_APP_VERSION, .ma
 
 enum {
     HIT_NONE, HIT_EXIT, HIT_PLAY, HIT_PREV, HIT_NEXT, HIT_PAUSE, HIT_LIVE, HIT_FAV, HIT_LIST,
-    HIT_VOL, HIT_VOL_DN, HIT_VOL_UP, HIT_TAB_FAV, HIT_TAB_ALL, HIT_REFRESH, HIT_ROWS, HIT_WIFI, HIT_STAGE,
+    HIT_VOL, HIT_VOL_DN, HIT_VOL_UP, HIT_TAB0, HIT_TAB1, HIT_TAB2, HIT_REFRESH, HIT_SUB, HIT_ROWS, HIT_WIFI,
+    HIT_STAGE,
     HIT_WX, HIT_WX_SEARCH, HIT_WX_REFRESH, HIT_WX_CLOSE, HIT_WX_PANEL, HIT_KB,
 };
 
 /* ── state ─────────────────────────────────────────────────────────────── */
+
+volatile bool g_en;                 /* International: English screens */
+
+/* what the list panel shows */
+enum { V_FAV, V_ALL, V_GENRES, V_FOUND, V_PICKER };
+static int s_view = V_FAV;
+static int s_vsel;                  /* selection in the genre / country views */
+static bool s_head_focus;           /* the pad is on the header row (country / back) */
+static bool s_region_unset;         /* first start: the region is still to be chosen */
+
+static const struct { const char *he, *en, *tag; } GENRES[] = {
+    { "שנות ה־80", "80s", "80s" }, { "שנות ה־90", "90s", "90s" }, { "שנות ה־70", "70s", "70s" },
+    { "אולדיז", "Oldies", "oldies" }, { "פופ", "Pop", "pop" }, { "רוק", "Rock", "rock" },
+    { "רוק קלאסי", "Classic rock", "classic rock" }, { "ג'אז", "Jazz", "jazz" },
+    { "מוזיקה קלאסית", "Classical", "classical" }, { "דאנס", "Dance", "dance" },
+    { "אלקטרונית", "Electronic", "electronic" }, { "צ'ילאאוט", "Chillout", "chillout" },
+    { "היפ הופ", "Hip hop", "hip hop" }, { "קאנטרי", "Country", "country" }, { "בלוז", "Blues", "blues" },
+    { "מטאל", "Metal", "metal" }, { "רגאיי", "Reggae", "reggae" }, { "חדשות", "News", "news" },
+};
+#define NGENRES ((int)(sizeof(GENRES) / sizeof(GENRES[0])))
 
 static station_list_t s_list;
 static int s_sel;                   /* carousel / list selection in s_list */
@@ -221,32 +245,82 @@ static void select_list(station_list_t l, const player_status_t *ps)
     s_scroll = 0;
 }
 
+/* Directory work runs on one worker thread, a job at a time: the main loop starts the
+ * pending job once the worker is free (a newer request of the same kind replaces it). */
+enum { JOB_NONE, JOB_NET, JOB_REFRESH, JOB_COUNTRIES, JOB_SEARCH };
+static int s_job;                    /* pending */
+static char s_job_tag[48], s_job_name[64], s_job_label[64];
+static int s_run_job;                /* running: its own copy of the request */
+static char s_run_tag[48], s_run_name[64], s_run_label[64];
+
 static int worker(void *arg)
 {
+    (void)arg;
     if (net_state() != NET_UP) {
         const papp_if_net_t *net = net_if();
         int r = net ? net->up(20000) : PAPP_E_UNSUPPORTED;
         net_set_state(r == PAPP_E_OK ? NET_UP : NET_DOWN);
         papp_log("radio3d: wifi %s (%d)\n", r == PAPP_E_OK ? "up" : "down", r);
     }
-    if (net_state() == NET_UP && (arg || stations_count(LIST_ALL) == 0))
-        stations_refresh();
+    if (net_state() == NET_UP) {
+        switch (s_run_job) {
+        case JOB_NET:
+            if (stations_count(LIST_ALL) == 0 && !s_region_unset)
+                stations_refresh();
+            break;
+        case JOB_REFRESH:
+            stations_refresh();
+            break;
+        case JOB_COUNTRIES:
+            countries_refresh();
+            break;
+        case JOB_SEARCH:
+            stations_search(s_run_tag, s_run_name, s_run_label);
+            break;
+        }
+    }
     s_worker_busy = false;
     return 0;
 }
 
-static void start_worker(bool refresh)
+static void start_worker(int job)
 {
     if (s_worker_busy)
         return;
     if (s_worker)
         papp_thread_join(s_worker, 0, NULL);
+    s_run_job = job;
+    snprintf(s_run_tag, sizeof(s_run_tag), "%s", s_job_tag);
+    snprintf(s_run_name, sizeof(s_run_name), "%s", s_job_name);
+    snprintf(s_run_label, sizeof(s_run_label), "%s", s_job_label);
     s_worker_busy = true;
     papp_thread_cfg_t cfg = { .name = "radio_work", .stack_size = 16384, .prio = PAPP_PRIO_LOW, .core = 0,
                              .flags = PAPP_THREAD_STACK_PSRAM };
-    s_worker = papp_thread_create(worker, refresh ? (void *)1 : NULL, &cfg);
+    s_worker = papp_thread_create(worker, NULL, &cfg);
     if (!s_worker)
         s_worker_busy = false;
+}
+
+static void queue_job(int job)
+{
+    s_job = job;
+}
+
+static void dispatch_jobs(void)
+{
+    if (s_job && !s_worker_busy) {
+        int j = s_job;
+        s_job = JOB_NONE;
+        start_worker(j);
+    }
+}
+
+static void search_stations(const char *tag, const char *name, const char *label)
+{
+    snprintf(s_job_tag, sizeof(s_job_tag), "%s", tag ? tag : "");
+    snprintf(s_job_name, sizeof(s_job_name), "%s", name ? name : "");
+    snprintf(s_job_label, sizeof(s_job_label), "%s", label);
+    queue_job(JOB_SEARCH);
 }
 
 /* ── overlay ───────────────────────────────────────────────────────────── */
@@ -262,11 +336,12 @@ static void fmt_behind(char *out, size_t cap, uint32_t s)
 static const char *state_text(const player_status_t *ps)
 {
     switch (ps->state) {
-    case PLAYER_CONNECTING: return ps->error[0] ? ps->error : "מתחבר…";
-    case PLAYER_BUFFERING: return "טוען…";
-    case PLAYER_PLAYING: return ps->paused ? "מושהה" : ps->behind_s >= 1 ? "מנגן באיחור" : "שידור חי";
-    case PLAYER_ERROR: return ps->error[0] ? ps->error : "שגיאה";
-    default: return "עצור";
+    case PLAYER_CONNECTING: return ps->error[0] ? ps->error : TR("מתחבר…", "Connecting…");
+    case PLAYER_BUFFERING: return TR("טוען…", "Buffering…");
+    case PLAYER_PLAYING: return ps->paused ? TR("מושהה", "Paused")
+                              : ps->behind_s >= 1 ? TR("מנגן באיחור", "Playing behind live") : TR("שידור חי", "Live");
+    case PLAYER_ERROR: return ps->error[0] ? ps->error : TR("שגיאה", "Error");
+    default: return TR("עצור", "Stopped");
     }
 }
 
@@ -326,7 +401,7 @@ static void draw_weather_top(canvas_t *c)
     fmt_temp(hi, sizeof(hi), d->tmax);
     fmt_temp(lo, sizeof(lo), d->tmin);
     if (d->rain_pct >= 0)
-        snprintf(line, sizeof(line), "%s / %s · גשם %d%%", hi, lo, d->rain_pct);
+        snprintf(line, sizeof(line), TR("%s / %s · גשם %d%%", "%s / %s · rain %d%%"), hi, lo, d->rain_pct);
     else
         snprintf(line, sizeof(line), "%s / %s", hi, lo);
     text_draw_shadow(c, &font_s, x, 56, maxw, ALIGN_LEFT, line, C_DIM);
@@ -348,7 +423,7 @@ static void draw_weather_panel(canvas_t *c)
     icon(c, &icon_m, WX_X0 + 34, WX_Y0 + 30, ICO_CLOSE, C_TEXT);
     pill(c, WX_X0 + 70, WX_Y0 + 10, 130, 40, C_ACCENT, 255);
     icon(c, &icon_m, WX_X0 + 92, WX_Y0 + 30, ICO_SEARCH, C_GLASS);
-    text_draw(c, &font_s, WX_X0 + 160, WX_Y0 + 37, 80, ALIGN_CENTER, "חפש עיר", C_GLASS);
+    text_draw(c, &font_s, WX_X0 + 160, WX_Y0 + 37, 80, ALIGN_CENTER, TR("חפש עיר", "Find city"), C_GLASS);
     circle(c, WX_X0 + 232, WX_Y0 + 30, 22, 0, C_CARD, 255);
     icon(c, &icon_m, WX_X0 + 232, WX_Y0 + 30, ICO_REFRESH, weather_busy() ? C_ACCENT : C_TEXT);
     if (status[0])
@@ -356,7 +431,8 @@ static void draw_weather_panel(canvas_t *c)
 
     if (!w.valid) {
         text_draw(c, &font_m, 400, 240, 600, ALIGN_CENTER,
-                  net_state() == NET_UP ? "טוען את התחזית…" : "אין חיבור Wi-Fi", C_DIM);
+                  net_state() == NET_UP ? TR("טוען את התחזית…", "Loading the forecast…")
+                                         : TR("אין חיבור Wi-Fi", "No Wi-Fi connection"), C_DIM);
         return;
     }
     /* now: big icon, temperature, description, humidity and wind */
@@ -364,16 +440,19 @@ static void draw_weather_panel(canvas_t *c)
     fmt_temp(buf, sizeof(buf), w.temp);
     text_draw(c, &font_xl, WX_X1 - 128, 184, 0, ALIGN_RIGHT, buf, C_TEXT);
     text_draw(c, &font_m, WX_X1 - 240, 160, 300, ALIGN_RIGHT, weather_text(w.code), C_TEXT);
-    snprintf(buf, sizeof(buf), "לחות %d%%  ·  רוח %d קמ\"ש", w.humidity, (int)lroundf(w.wind_kmh));
+    snprintf(buf, sizeof(buf), TR("לחות %d%%  ·  רוח %d קמ\"ש", "Humidity %d%%  ·  wind %d km/h"), w.humidity,
+             (int)lroundf(w.wind_kmh));
     text_draw(c, &font_s, WX_X1 - 240, 190, 300, ALIGN_RIGHT, buf, C_DIM);
 
-    /* the days, today on the right */
+    /* the days, today first: on the right in Hebrew, on the left in English */
     static const char *const names[] = { "ראשון", "שני", "שלישי", "רביעי", "חמישי", "שישי", "שבת" };
+    static const char *const names_en[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
     for (int i = 0; i < w.ndays && i < WEATHER_DAYS; i++) {
         const weather_day_t *d = &w.days[i];
-        int cx = WX_X1 - 60 - i * 120;
+        int cx = g_en ? WX_X0 + 60 + i * 120 : WX_X1 - 60 - i * 120;
+        int wd = weekday(d->year, d->month, d->day);
         fill_rect(c, cx - 54, 222, 108, 150, C_CARD, i == 0 ? 255 : 170);
-        text_draw(c, &font_s, cx, 246, 104, ALIGN_CENTER, i == 0 ? "היום" : names[weekday(d->year, d->month, d->day)],
+        text_draw(c, &font_s, cx, 246, 104, ALIGN_CENTER, i == 0 ? TR("היום", "Today") : g_en ? names_en[wd] : names[wd],
                   i == 0 ? C_ACCENT : C_TEXT);
         icon(c, &icon_l, cx, 284, weather_icon(d->code, true), rgb565(weather_icon_color(d->code, true)));
         char hi[16], lo[16];
@@ -405,7 +484,7 @@ static const kb_key_t KB_HE[KB_ROWS][11] = {
     { {"ק",1}, {"ר",1}, {"א",1}, {"ט",1}, {"ו",1}, {"ן",1}, {"ם",1}, {"פ",1}, {"",1.6f,K_BKSP} },
     { {"ש",1}, {"ד",1}, {"ג",1}, {"כ",1}, {"ע",1}, {"י",1}, {"ח",1}, {"ל",1}, {"ך",1}, {"ף",1} },
     { {"ז",1}, {"ס",1}, {"ב",1}, {"ה",1}, {"נ",1}, {"מ",1}, {"צ",1}, {"ת",1}, {"ץ",1}, {"-",1} },
-    { {"ABC",1.6f,K_LANG}, {"רווח",5,K_SPACE}, {"ביטול",1.6f,K_CANCEL}, {"חפש",2,K_OK} },
+    { {"ABC",1.6f,K_LANG}, {"רווח",5,K_SPACE}, {"ביטול",1.6f,K_CANCEL}, {"חפש",2,K_OK} },   /* see kb_press */
 };
 static const kb_key_t KB_EN[KB_ROWS][11] = {
     { {"q",1}, {"w",1}, {"e",1}, {"r",1}, {"t",1}, {"y",1}, {"u",1}, {"i",1}, {"o",1}, {"p",1}, {"",1.6f,K_BKSP} },
@@ -415,6 +494,7 @@ static const kb_key_t KB_EN[KB_ROWS][11] = {
 };
 
 static bool s_kb_open;
+static bool s_kb_station;           /* searching stations (else a city) */
 static bool s_kb_en;
 static bool s_kb_pad;               /* the pad moved the cursor: show it */
 static int s_kb_row, s_kb_col;
@@ -465,9 +545,14 @@ static bool kb_hit(int x, int y, int *r, int *i)
     return false;
 }
 
-static void kb_open(void)
+static void kb_open(bool station)
 {
     s_kb_open = true;
+    s_kb_station = station;
+    if (station)
+        s_kb_en = g_en;                 /* a city keeps the layout last used for one */
+    else
+        s_kb_en = setting_int("kb_en.txt", g_en) != 0;
     s_kb_text[0] = 0;
     s_kb_row = 1;
     s_kb_col = 4;
@@ -508,7 +593,14 @@ static void kb_press(int r, int i)
         s_kb_open = false;
         break;
     case K_OK:
-        if (s_kb_text[0]) {
+        if (s_kb_text[0] && s_kb_station) {
+            search_stations(NULL, s_kb_text, s_kb_text);
+            s_view = V_FOUND;
+            s_vsel = 0;
+            s_list = LIST_FOUND;
+            s_sel = 0;
+            s_scroll = 0;
+        } else if (s_kb_text[0]) {
             weather_search_city(s_kb_text);
             setting_set_int("kb_en.txt", s_kb_en);
         }
@@ -531,7 +623,12 @@ static void draw_keyboard(canvas_t *c)
             fill_rect(c, cx, 146, 2, 30, C_ACCENT, 255);
         }
     } else {
-        text_draw(c, &font_m, 620, 170, 460, ALIGN_RIGHT, s_kb_en ? "City name" : "שם העיר", C_DIM);
+        const char *hint = s_kb_station ? (s_kb_en ? "Station name or genre" : "שם תחנה או סגנון")
+                                        : (s_kb_en ? "City name" : "שם העיר");
+        if (s_kb_en)
+            text_draw(c, &font_m, 150, 170, 460, ALIGN_LEFT, hint, C_DIM);
+        else
+            text_draw(c, &font_m, 620, 170, 460, ALIGN_RIGHT, hint, C_DIM);
         if (blink)
             fill_rect(c, s_kb_en ? 150 : 624, 146, 2, 30, C_ACCENT, 255);
     }
@@ -606,18 +703,23 @@ static void draw_now_playing(canvas_t *c, const player_status_t *ps)
         name = ps->station.name;
         have = true;
     }
+    /* centred over the stage; left of the list panel while it is open */
+    int cx = SCREEN_W / 2 - (int)((SCREEN_W / 2 - LIST_X0 / 2 - 4) * s_list_anim);
+    int full = 700 - (int)(320 * s_list_anim);
     if (!have) {
         char status[96];
         stations_status(status, sizeof(status));
-        text_draw_shadow(c, &font_l, SCREEN_W / 2, 110, 700, ALIGN_CENTER,
-                         stations_busy() ? status : n ? "בחר תחנה" : status, C_TEXT);
+        text_draw_shadow(c, &font_l, cx, 110, full, ALIGN_CENTER,
+                         s_region_unset ? TR("בחר אזור · Choose a region", "בחר אזור · Choose a region")
+                         : stations_busy() || stations_searching() ? status
+                         : n ? TR("בחר תחנה", "Choose a station") : status, C_TEXT);
         return;
     }
-    int w = 540;
-    text_draw_shadow(c, &font_xl, SCREEN_W / 2, 100, w + 160, ALIGN_CENTER, name, C_TEXT);
+    int w = full - 160;
+    text_draw_shadow(c, &font_xl, cx, 100, w + 160, ALIGN_CENTER, name, C_TEXT);
     bool same = ps->state != PLAYER_STOPPED && !s_play_at;
     if (same && ps->title[0])
-        text_draw_shadow(c, &font_m, SCREEN_W / 2, 138, w + 160, ALIGN_CENTER, ps->title, C_ACCENT);
+        text_draw_shadow(c, &font_m, cx, 138, w + 160, ALIGN_CENTER, ps->title, C_ACCENT);
     char line[128];
     if (same) {
         const char *stt = state_text(ps);
@@ -625,10 +727,10 @@ static void draw_now_playing(canvas_t *c, const player_status_t *ps)
             snprintf(line, sizeof(line), "%s  ·  %s %u kbps", stt, ps->codec, ps->bitrate_kbps);
         else
             snprintf(line, sizeof(line), "%s", stt);
-        text_draw_shadow(c, &font_s, SCREEN_W / 2, ps->title[0] ? 166 : 140, w, ALIGN_CENTER, line,
+        text_draw_shadow(c, &font_s, cx, ps->title[0] ? 166 : 140, w, ALIGN_CENTER, line,
                          ps->state == PLAYER_ERROR ? C_RED : C_DIM);
     } else if (s_play_at) {
-        text_draw_shadow(c, &font_s, SCREEN_W / 2, 140, w, ALIGN_CENTER, "עוד רגע…", C_DIM);
+        text_draw_shadow(c, &font_s, cx, 140, w, ALIGN_CENTER, TR("עוד רגע…", "Just a moment…"), C_DIM);
     }
 }
 
@@ -669,12 +771,161 @@ static void draw_controls(canvas_t *c, const player_status_t *ps, bool fav)
     text_draw(c, &font_m, 700, CTL_Y + 9, 110, ALIGN_CENTER, live, fg);
 }
 
+/* ── the list panel: favourites / stations / genres, the found stations, the region picker ── */
+
+#define SUB_H 44                     /* the header row: the country, or back to the genres */
+
+static bool view_is_stations(int v)
+{
+    return v == V_FAV || v == V_ALL || v == V_FOUND;
+}
+
+static station_list_t view_list(int v)
+{
+    return v == V_FAV ? LIST_FAVORITES : v == V_FOUND ? LIST_FOUND : LIST_ALL;
+}
+
+static bool view_has_sub(int v)
+{
+    return v == V_ALL || v == V_FOUND;
+}
+
+static int view_tab(int v)
+{
+    return v == V_FAV ? 0 : v == V_ALL ? 1 : 2;
+}
+
+/* rows in the view: stations, 1 search + the genres, or Israel + worldwide + the countries */
+static int view_rows(void)
+{
+    if (view_is_stations(s_view))
+        return (int)stations_count(view_list(s_view));
+    if (s_view == V_GENRES)
+        return 1 + NGENRES;
+    return 2 + (int)countries_count();
+}
+
+static int *view_sel(void)
+{
+    return view_is_stations(s_view) ? &s_sel : &s_vsel;
+}
+
 static void list_geometry(int *x0, int *rows_y0, int *rows_y1)
 {
     int w = LIST_X1 - LIST_X0;
     *x0 = LIST_X0 + (int)((1.f - s_list_anim) * (w + 20));
-    *rows_y0 = LIST_Y0 + LIST_HEAD;
+    *rows_y0 = LIST_Y0 + LIST_HEAD + (view_has_sub(s_view) ? SUB_H : 0);
     *rows_y1 = LIST_Y1 - 26;
+}
+
+static void scroll_to_sel(void)
+{
+    int x0, ry0, ry1;
+    list_geometry(&x0, &ry0, &ry1);
+    float top = (float)(*view_sel() * ROW_H), bottom = top + ROW_H;
+    if (top < s_scroll)
+        s_scroll = top;
+    if (bottom > s_scroll + (ry1 - ry0))
+        s_scroll = bottom - (ry1 - ry0);
+    if (s_scroll < 0)
+        s_scroll = 0;
+}
+
+/* the picker row of the current region: 0 Israel, 1 worldwide, 2.. a country */
+static int picker_current(void)
+{
+    if (s_region_unset)
+        return -1;
+    if (!g_en)
+        return 0;
+    const char *cc = stations_country();
+    if (strcmp(cc, COUNTRY_WORLD) == 0)
+        return 1;
+    country_t c;
+    for (size_t i = 0; countries_get(i, &c); i++)
+        if (strcmp(c.cc, cc) == 0)
+            return 2 + (int)i;
+    return -1;
+}
+
+static void set_view(int v, const player_status_t *ps)
+{
+    s_head_focus = false;
+    if (v == V_PICKER) {
+        if (countries_count() == 0)
+            queue_job(JOB_COUNTRIES);
+        s_view = v;
+        int cur = picker_current();
+        s_vsel = cur > 0 ? cur : 0;
+        s_scroll = 0;
+        scroll_to_sel();
+        return;
+    }
+    s_view = v;
+    if (view_is_stations(v)) {
+        select_list(view_list(v), ps);
+        scroll_to_sel();
+    } else {
+        s_vsel = 0;
+        s_scroll = 0;
+    }
+}
+
+static void choose_region(int row, const player_status_t *ps)
+{
+    char cc[4] = "IL";
+    bool en = row != 0;
+    if (row == 1) {
+        snprintf(cc, sizeof(cc), "%s", COUNTRY_WORLD);
+    } else if (row >= 2) {
+        country_t c;
+        if (!countries_get((size_t)(row - 2), &c))
+            return;
+        snprintf(cc, sizeof(cc), "%s", c.cc);
+    }
+    bool changed = s_region_unset || en != g_en || strcmp(cc, stations_country()) != 0;
+    g_en = en;
+    s_region_unset = false;
+    file_save("region.txt", en ? "en" : "he", 2);
+    file_save("country.txt", cc, strlen(cc));
+    if (changed) {
+        stations_set_country(cc);
+        queue_job(JOB_REFRESH);
+    }
+    papp_log("radio3d: region %s, country %s\n", en ? "international" : "israel", cc);
+    set_view(V_ALL, ps);
+}
+
+/* x of a point `off` pixels in from the reading start (the right in Hebrew, the left in English) */
+static int from_start(int x0, int x1, int off)
+{
+    return g_en ? x0 + off : x1 - off;
+}
+
+static int from_end(int x0, int x1, int off)
+{
+    return g_en ? x1 - off : x0 + off;
+}
+
+static void draw_row(canvas_t *rc, int x0, int x1, int y, bool sel, bool mark, uint32_t dot, const char *ico,
+                     const char *name, const char *meta, bool star)
+{
+    if (sel)
+        fill_rect(rc, x0 + 6, y + 2, x1 - x0 - 12, ROW_H - 4, C_CARD, 255);
+    if (mark)
+        fill_rect(rc, g_en ? x0 + 6 : x1 - 10, y + 8, 4, ROW_H - 16, C_ACCENT, 255);
+    int dx = from_start(x0, x1, 30);
+    if (ico)
+        icon(rc, &icon_m, dx, y + ROW_H / 2, ico, mark ? C_ACCENT : C_DIM);
+    else
+        circle(rc, (float)dx, (float)(y + ROW_H / 2), 9, 0, rgb565(dot), 255);
+    int nw = x1 - x0 - (star ? 182 : meta ? 150 : 70);    /* clear of the star and the codec */
+    text_draw(rc, &font_m, from_start(x0, x1, 50), y + 34, nw, g_en ? ALIGN_LEFT : ALIGN_RIGHT, name,
+              mark ? C_ACCENT : C_TEXT);
+    if (meta)
+        text_draw(rc, &font_s, from_end(x0, x1, 16), y + 33, 90, g_en ? ALIGN_RIGHT : ALIGN_LEFT, meta, C_DIM);
+    if (star)
+        icon(rc, &icon_m, from_end(x0, x1, 110), y + ROW_H / 2, ICO_STAR, C_ACCENT);
 }
 
 static void draw_list(canvas_t *c, const player_status_t *ps)
@@ -686,49 +937,118 @@ static void draw_list(canvas_t *c, const player_status_t *ps)
     int x1 = x0 + (LIST_X1 - LIST_X0);
     fill_rect(c, x0, LIST_Y0, 1, LIST_Y1 - LIST_Y0, C_LINE, 255);
 
-    /* tabs: favourites on the right (Hebrew reads from the right) */
-    int tw = 150;
-    bool fav_tab = s_list == LIST_FAVORITES;
-    pill(c, x1 - tw - 10, LIST_Y0 + 8, tw, 34, fav_tab ? C_ACCENT : C_CARD, 255);
-    text_draw(c, &font_s, x1 - 10 - tw / 2, LIST_Y0 + 32, tw - 16, ALIGN_CENTER, "מועדפים", fav_tab ? C_GLASS : C_TEXT);
-    pill(c, x1 - 2 * tw - 20, LIST_Y0 + 8, tw, 34, !fav_tab ? C_ACCENT : C_CARD, 255);
-    text_draw(c, &font_s, x1 - 20 - tw - tw / 2, LIST_Y0 + 32, tw - 16, ALIGN_CENTER, "כל התחנות",
-              !fav_tab ? C_GLASS : C_TEXT);
-    icon(c, &icon_m, x0 + 28, LIST_Y0 + 25, ICO_REFRESH, stations_busy() ? C_ACCENT : C_DIM);
+    /* header: the tabs (or the picker's title) from the reading start, an icon at the end */
+    if (s_view == V_PICKER) {
+        icon(c, &icon_m, from_start(x0, x1, 26), LIST_Y0 + 25, ICO_GLOBE, C_ACCENT);
+        text_draw(c, &font_m, from_start(x0, x1, 50), LIST_Y0 + 34, 260, g_en ? ALIGN_LEFT : ALIGN_RIGHT,
+                  s_region_unset ? "בחר אזור · Region" : TR("בחר אזור", "Choose region"), C_TEXT);
+        if (!s_region_unset)
+            icon(c, &icon_m, from_end(x0, x1, 28), LIST_Y0 + 25, ICO_CLOSE, C_DIM);
+    } else {
+        static const char *const he[3] = { "מועדפים", "תחנות", "ז'אנרים" };
+        static const char *const en[3] = { "Favorites", "Stations", "Genres" };
+        int tw = 100, tab = view_tab(s_view);
+        for (int k = 0; k < 3; k++) {
+            int tx = g_en ? x0 + 8 + k * (tw + 6) : x1 - 8 - tw - k * (tw + 6);
+            pill(c, tx, LIST_Y0 + 8, tw, 34, k == tab ? C_ACCENT : C_CARD, 255);
+            text_draw(c, &font_s, tx + tw / 2, LIST_Y0 + 32, tw - 12, ALIGN_CENTER, g_en ? en[k] : he[k],
+                      k == tab ? C_GLASS : C_TEXT);
+        }
+        icon(c, &icon_m, from_end(x0, x1, 28), LIST_Y0 + 25, ICO_REFRESH,
+             stations_busy() || stations_searching() || countries_busy() ? C_ACCENT : C_DIM);
+    }
+
+    /* the header row: the region (tap to change it), or back to the genres */
+    if (view_has_sub(s_view)) {
+        int y = LIST_Y0 + LIST_HEAD;
+        fill_rect(c, x0 + 6, y + 2, x1 - x0 - 12, SUB_H - 6, s_head_focus ? C_LINE : C_CARD, 255);
+        char label[80];
+        if (s_view == V_ALL) {
+            const char *cc = stations_country();
+            snprintf(label, sizeof(label), "%s", !g_en ? "ישראל · עברית"
+                     : strcmp(cc, COUNTRY_WORLD) == 0 ? "Worldwide" : country_name(cc));
+            icon(c, &icon_m, from_start(x0, x1, 28), y + SUB_H / 2 - 1, ICO_GLOBE, C_ACCENT);
+            text_draw(c, &font_m, from_start(x0, x1, 52), y + 30, 220, g_en ? ALIGN_LEFT : ALIGN_RIGHT, label, C_TEXT);
+            text_draw(c, &font_s, from_end(x0, x1, 36), y + 29, 90, g_en ? ALIGN_RIGHT : ALIGN_LEFT,
+                      TR("שנה", "Change"), C_ACCENT);
+            icon(c, &icon_m, from_end(x0, x1, 20), y + SUB_H / 2 - 1, g_en ? ICO_FWD : ICO_BACK, C_ACCENT);
+        } else {
+            stations_found_label(label, sizeof(label));
+            icon(c, &icon_m, from_start(x0, x1, 28), y + SUB_H / 2 - 1, g_en ? ICO_BACK : ICO_FWD, C_ACCENT);
+            text_draw(c, &font_m, from_start(x0, x1, 52), y + 30, 300, g_en ? ALIGN_LEFT : ALIGN_RIGHT, label, C_TEXT);
+        }
+    }
 
     canvas_t rc = *c;
     rc.cx0 = x0 > c->cx0 ? x0 : c->cx0;
     rc.cy0 = ry0;
     rc.cy1 = ry1;
-    int n = list_count();
-    int playing = ps->state != PLAYER_STOPPED ? stations_find(s_list, ps->station.url) : -1;
+    int n = view_rows();
+    int sel = s_head_focus ? -1 : *view_sel();
     int first = (int)(s_scroll / ROW_H);
-    for (int i = first; i < n && i <= first + (ry1 - ry0) / ROW_H + 1; i++) {
-        station_t st;
-        if (!stations_get(s_list, (size_t)i, &st))
-            break;
-        int y = ry0 + i * ROW_H - (int)s_scroll;
-        if (i == s_sel)
-            fill_rect(&rc, x0 + 6, y + 2, x1 - x0 - 12, ROW_H - 4, C_CARD, 255);
-        if (i == playing)
-            fill_rect(&rc, x1 - 10, y + 8, 4, ROW_H - 16, C_ACCENT, 255);
-        circle(&rc, (float)(x1 - 30), (float)(y + ROW_H / 2), 9, 0, (uint16_t)(
-               ((station_color(st.name) >> 8) & 0xF800) | ((station_color(st.name) >> 5) & 0x07E0) |
-               ((station_color(st.name) >> 3) & 0x1F)), 255);
-        text_draw(&rc, &font_m, x1 - 50, y + 34, x1 - x0 - 150, ALIGN_RIGHT, st.name,
-                  i == playing ? C_ACCENT : C_TEXT);
-        char meta[24];
-        snprintf(meta, sizeof(meta), st.bitrate ? "%s %u" : "%s", st.codec, st.bitrate);
-        text_draw(&rc, &font_s, x0 + 16, y + 33, 90, ALIGN_LEFT, meta, C_DIM);
-        if (stations_is_favorite(&st))
-            icon(&rc, &icon_m, x0 + 110, y + ROW_H / 2, ICO_STAR, C_ACCENT);
+    int last = first + (ry1 - ry0) / ROW_H + 1;
+    if (view_is_stations(s_view)) {
+        station_list_t l = view_list(s_view);
+        int playing = ps->state != PLAYER_STOPPED ? stations_find(l, ps->station.url) : -1;
+        for (int i = first; i < n && i <= last; i++) {
+            station_t st;
+            if (!stations_get(l, (size_t)i, &st))
+                break;
+            char meta[24];
+            snprintf(meta, sizeof(meta), st.bitrate ? "%s %u" : "%s", st.codec, st.bitrate);
+            draw_row(&rc, x0, x1, ry0 + i * ROW_H - (int)s_scroll, i == sel, i == playing, station_color(st.name),
+                     NULL, st.name, meta, stations_is_favorite(&st));
+        }
+        if (n == 0) {
+            const char *msg = s_view == V_FAV ? TR("אין מועדפים עדיין", "No favorites yet")
+                            : stations_searching() || stations_busy() ? TR("טוען…", "Loading…")
+                            : TR("אין תחנות", "No stations");
+            text_draw(&rc, &font_m, (x0 + x1) / 2, ry0 + 60, x1 - x0 - 30, ALIGN_CENTER, msg, C_DIM);
+        }
+    } else if (s_view == V_GENRES) {
+        char cur[64];
+        stations_found_label(cur, sizeof(cur));
+        for (int i = first; i < n && i <= last; i++) {
+            int y = ry0 + i * ROW_H - (int)s_scroll;
+            if (i == 0) {
+                draw_row(&rc, x0, x1, y, i == sel, false, 0, ICO_SEARCH, TR("חיפוש תחנה…", "Search stations…"), NULL,
+                         false);
+                continue;
+            }
+            const char *name = g_en ? GENRES[i - 1].en : GENRES[i - 1].he;
+            draw_row(&rc, x0, x1, y, i == sel, strcmp(cur, name) == 0 && stations_count(LIST_FOUND), 0, ICO_MUSIC,
+                     name, NULL, false);
+        }
+    } else {
+        int cur = picker_current();
+        for (int i = first; i < n && i <= last; i++) {
+            int y = ry0 + i * ROW_H - (int)s_scroll;
+            if (i == 0) {
+                draw_row(&rc, x0, x1, y, i == sel, cur == 0, 0, ICO_PIN, "ישראל · עברית", "Israel", false);
+            } else if (i == 1) {
+                draw_row(&rc, x0, x1, y, i == sel, cur == 1, 0, ICO_GLOBE, TR("כל העולם · English", "Worldwide"),
+                         NULL, false);
+            } else {
+                country_t ct;
+                if (!countries_get((size_t)(i - 2), &ct))
+                    break;
+                char meta[16];
+                snprintf(meta, sizeof(meta), "%u", ct.stations);
+                draw_row(&rc, x0, x1, y, i == sel, cur == i, station_color(ct.cc), NULL, ct.name, meta, false);
+            }
+        }
+        if (n <= 2)
+            text_draw(&rc, &font_s, (x0 + x1) / 2, ry0 + 2 * ROW_H + 30, x1 - x0 - 30, ALIGN_CENTER,
+                      countries_busy() || s_job == JOB_COUNTRIES || s_run_job == JOB_COUNTRIES
+                          ? TR("טוען את רשימת המדינות…", "Loading the countries…")
+                          : TR("אין רשימת מדינות", "No country list"), C_DIM);
     }
-    if (n == 0)
-        text_draw(&rc, &font_m, (x0 + x1) / 2, ry0 + 60, x1 - x0 - 30, ALIGN_CENTER,
-                  s_list == LIST_FAVORITES ? "אין מועדפים עדיין" : "אין תחנות", C_DIM);
-    char status[96];
-    stations_status(status, sizeof(status));
-    text_draw(c, &font_s, x1 - 14, LIST_Y1 - 6, x1 - x0 - 28, ALIGN_RIGHT, status, C_DIM);
+    if (s_view != V_PICKER) {
+        char status[96];
+        stations_status(status, sizeof(status));
+        text_draw(c, &font_s, from_start(x0, x1, 14), LIST_Y1 - 6, x1 - x0 - 28, g_en ? ALIGN_LEFT : ALIGN_RIGHT,
+                  status, C_DIM);
+    }
 }
 
 static void draw_overlay(canvas_t *c, const player_status_t *ps)
@@ -760,7 +1080,7 @@ static void draw_overlay(canvas_t *c, const player_status_t *ps)
 
     if (net_state() == NET_DOWN) {
         pill(c, 150, 200, 500, 64, PAPP_RGB565(60, 16, 20), 235);
-        text_draw(c, &font_m, 400, 241, 470, ALIGN_CENTER, "אין חיבור Wi-Fi · הקש כאן להגדרה", C_TEXT);
+        text_draw(c, &font_m, 400, 241, 470, ALIGN_CENTER, TR("אין חיבור Wi-Fi · הקש כאן להגדרה", "No Wi-Fi · tap here to set it up"), C_TEXT);
     }
     if (s_toast_until > papp_time_us()) {
         int w = text_width(&font_m, s_toast) + 48;
@@ -821,15 +1141,17 @@ static int hit_test(int x, int y)
         list_geometry(&x0, &ry0, &ry1);
         if (x >= x0 && y >= LIST_Y0 && y < LIST_Y1) {
             int x1 = x0 + (LIST_X1 - LIST_X0);
-            if (y < ry0) {
-                if (x >= x1 - 160)
-                    return HIT_TAB_FAV;
-                if (x >= x1 - 320)
-                    return HIT_TAB_ALL;
-                if (x < x0 + 60)
-                    return HIT_REFRESH;
-                return HIT_NONE;
+            if (y < LIST_Y0 + LIST_HEAD) {
+                int e = g_en ? x1 - x : x - x0;          /* from the end of the reading line */
+                if (e < 56)
+                    return HIT_REFRESH;                  /* the picker: its close button */
+                if (s_view == V_PICKER)
+                    return HIT_NONE;
+                int k = (g_en ? x - x0 - 8 : x1 - 8 - x) / 106;
+                return k <= 0 ? HIT_TAB0 : k == 1 ? HIT_TAB1 : k == 2 ? HIT_TAB2 : HIT_NONE;
             }
+            if (y < ry0)
+                return HIT_SUB;
             return HIT_ROWS;
         }
     }
@@ -845,11 +1167,38 @@ static void toggle_fav(const player_status_t *ps)
         return;
     bool fav = !stations_is_favorite(&st);
     stations_set_favorite(&st, fav);
-    toast(fav ? "נוסף למועדפים" : "הוסר מהמועדפים");
+    toast(fav ? TR("נוסף למועדפים", "Added to favorites") : TR("הוסר מהמועדפים", "Removed from favorites"));
     if (s_list == LIST_FAVORITES) {
         int n = list_count();
         if (s_sel >= n)
             s_sel = n ? n - 1 : 0;
+    }
+}
+
+/* A tap (or the pad's A) on row i of the panel */
+static void activate_row(int i, const player_status_t *ps)
+{
+    if (i < 0 || i >= view_rows())
+        return;
+    if (view_is_stations(s_view)) {
+        s_sel = i;
+        s_pos = (float)i;
+        play_index(i);
+    } else if (s_view == V_GENRES) {
+        s_vsel = i;
+        if (i == 0) {
+            kb_open(true);
+            return;
+        }
+        const char *label = g_en ? GENRES[i - 1].en : GENRES[i - 1].he;
+        search_stations(GENRES[i - 1].tag, NULL, label);
+        s_view = V_FOUND;
+        s_list = LIST_FOUND;
+        s_sel = 0;
+        s_scroll = 0;
+        s_head_focus = false;
+    } else {
+        choose_region(i, ps);
     }
 }
 
@@ -892,7 +1241,7 @@ static void press(int hit, const player_status_t *ps)
         s_wx_open = false;
         break;
     case HIT_WX_SEARCH:
-        kb_open();
+        kb_open(false);
         break;
     case HIT_WX_REFRESH:
         weather_refresh();
@@ -911,20 +1260,35 @@ static void press(int hit, const player_status_t *ps)
     case HIT_VOL_UP:
         player_set_volume(player_get_volume() + 5);
         break;
-    case HIT_TAB_FAV:
-        select_list(LIST_FAVORITES, ps);
+    case HIT_TAB0:
+        set_view(V_FAV, ps);
         break;
-    case HIT_TAB_ALL:
-        select_list(LIST_ALL, ps);
+    case HIT_TAB1:
+        set_view(V_ALL, ps);
+        break;
+    case HIT_TAB2:
+        set_view(s_view == V_GENRES && stations_count(LIST_FOUND) ? V_FOUND : V_GENRES, ps);
+        break;
+    case HIT_SUB:
+        set_view(s_view == V_ALL ? V_PICKER : V_GENRES, ps);
         break;
     case HIT_REFRESH:
-        start_worker(true);
+        if (s_view == V_PICKER) {
+            if (!s_region_unset)
+                set_view(V_ALL, ps);
+        } else if (s_view == V_FOUND || s_view == V_GENRES) {
+            char label[64];
+            stations_found_label(label, sizeof(label));
+            if (s_view == V_FOUND && label[0])
+                search_stations(s_run_tag, s_run_name, label);   /* again */
+        } else {
+            queue_job(JOB_REFRESH);
+        }
         break;
     case HIT_WIFI:
         if (papp_ui_wifi() == 1) {
             net_set_state(NET_UP);
-            if (stations_count(LIST_ALL) == 0)
-                start_worker(false);
+            queue_job(s_region_unset ? JOB_COUNTRIES : JOB_NET);
         }
         break;
     default:
@@ -968,7 +1332,7 @@ static void touch_input(const player_status_t *ps, papp_surface_t *surf)
         } else if (T.hit == HIT_ROWS && T.dragging) {
             int x0, ry0, ry1;
             list_geometry(&x0, &ry0, &ry1);
-            float maxs = (float)(list_count() * ROW_H - (ry1 - ry0));
+            float maxs = (float)(view_rows() * ROW_H - (ry1 - ry0));
             s_scroll = T.scroll0 - (float)(T.y - T.y0);
             if (s_scroll > maxs)
                 s_scroll = maxs;
@@ -995,19 +1359,16 @@ static void touch_input(const player_status_t *ps, papp_surface_t *surf)
         if (T.hit == HIT_ROWS) {
             int x0, ry0, ry1;
             list_geometry(&x0, &ry0, &ry1);
-            int i = (int)((T.y0 - ry0 + s_scroll) / ROW_H);
-            if (i >= 0 && i < list_count()) {
-                s_sel = i;
-                s_pos = (float)i;
-                play_index(i);
-            }
+            if (T.y0 >= ry0)
+                activate_row((int)((T.y0 - ry0 + s_scroll) / ROW_H), ps);
         } else if (T.hit == HIT_STAGE) {
             if (s_wx_open) {
                 s_wx_open = false;             /* a tap beside the forecast closes it */
                 return;
             }
             if (s_list_open) {
-                s_list_open = false;           /* a tap beside the list closes it */
+                if (!s_region_unset)
+                    s_list_open = false;       /* a tap beside the list closes it */
                 return;
             }
             /* a tap on a side record plays it */
@@ -1081,7 +1442,7 @@ static void pad_input(const player_status_t *ps)
         if (edge & (PAPP_BTN_B | PAPP_BTN_UP))
             s_wx_open = false;
         if (edge & PAPP_BTN_A)
-            kb_open();
+            kb_open(false);
         if (edge & PAPP_BTN_X)
             weather_refresh();
         if (edge & PAPP_BTN_L1)
@@ -1091,27 +1452,45 @@ static void pad_input(const player_status_t *ps)
         return;
     }
     if (s_list_open) {
-        int n = list_count();
-        if (edge & PAPP_BTN_UP && s_sel > 0)
-            s_sel--;
-        if (edge & PAPP_BTN_DOWN && s_sel + 1 < n)
-            s_sel++;
-        if (edge & (PAPP_BTN_LEFT | PAPP_BTN_RIGHT))
-            select_list(s_list == LIST_FAVORITES ? LIST_ALL : LIST_FAVORITES, ps);
-        if (edge & PAPP_BTN_A && n) {
-            s_pos = (float)s_sel;
-            play_index(s_sel);
+        int n = view_rows();
+        int *sel = view_sel();
+        if (edge & PAPP_BTN_UP) {
+            if (*sel > 0 && !s_head_focus)
+                (*sel)--;
+            else if (view_has_sub(s_view))
+                s_head_focus = true;
         }
-        if (edge & (PAPP_BTN_B | PAPP_BTN_START))
+        if (edge & PAPP_BTN_DOWN) {
+            if (s_head_focus)
+                s_head_focus = false;
+            else if (*sel + 1 < n)
+                (*sel)++;
+        }
+        if (edge & (PAPP_BTN_LEFT | PAPP_BTN_RIGHT) && s_view != V_PICKER) {
+            /* the next tab in reading order: right in English, left in Hebrew */
+            int d = (edge & PAPP_BTN_RIGHT) ? 1 : -1;
+            if (!g_en)
+                d = -d;
+            int t = (view_tab(s_view) + d + 3) % 3;
+            press(t == 0 ? HIT_TAB0 : t == 1 ? HIT_TAB1 : HIT_TAB2, ps);
+        }
+        if (edge & PAPP_BTN_A) {
+            if (s_head_focus)
+                press(HIT_SUB, ps);
+            else
+                activate_row(*view_sel(), ps);
+        }
+        if (edge & PAPP_BTN_B) {
+            if (s_view == V_PICKER && !s_region_unset)
+                set_view(V_ALL, ps);
+            else if (s_view == V_FOUND)
+                set_view(V_GENRES, ps);
+            else if (s_view != V_PICKER)
+                s_list_open = false;
+        }
+        if (edge & PAPP_BTN_START && !s_region_unset)
             s_list_open = false;
-        /* keep the selection in view */
-        int x0, ry0, ry1;
-        list_geometry(&x0, &ry0, &ry1);
-        float top = (float)(s_sel * ROW_H), bottom = top + ROW_H;
-        if (top < s_scroll)
-            s_scroll = top;
-        if (bottom > s_scroll + (ry1 - ry0))
-            s_scroll = bottom - (ry1 - ry0);
+        scroll_to_sel();
     } else {
         if (edge & PAPP_BTN_LEFT)
             step(-1);
@@ -1152,8 +1531,15 @@ int main(int argc, char **argv)
 #define SRAM_LOG(what) papp_log("radio3d: sram %u after " what "\n", (unsigned)papp_mem_free_size(PAPP_MEM_FAST))
     SRAM_LOG("surface");
     data_dir_make();
+    char region[8], cc[8];
+    setting_str("region.txt", region, sizeof(region), "");
+    setting_str("country.txt", cc, sizeof(cc), "IL");
+    s_region_unset = !region[0];
+    g_en = strncmp(region, "en", 2) == 0;
+    if (!g_en)
+        snprintf(cc, sizeof(cc), "IL");
     stations_init();
-    stations_load();
+    stations_load(cc);
     SRAM_LOG("stations");
     s_surf = surf;
     bool ok = scene_init();
@@ -1167,11 +1553,13 @@ int main(int argc, char **argv)
     }
     nowplaying_start();
     weather_start();
-    s_kb_en = setting_int("kb_en.txt", 0) != 0;
-    start_worker(false);
+    s_kb_en = g_en;
+    s_run_job = JOB_NET;
+    start_worker(JOB_NET);
     SRAM_LOG("threads");
 
     s_list = stations_count(LIST_FAVORITES) ? LIST_FAVORITES : LIST_ALL;
+    s_view = s_list == LIST_FAVORITES ? V_FAV : V_ALL;
     station_t last;
     if (player_last_station(&last)) {
         int i = stations_find(s_list, last.url);
@@ -1182,6 +1570,12 @@ int main(int argc, char **argv)
         player_play(&last);
     }
     s_pos = (float)s_sel;
+    if (s_region_unset) {               /* first start: the region picker comes first */
+        player_status_t ps0;
+        player_get_status(&ps0);
+        s_list_open = true;
+        set_view(V_PICKER, &ps0);
+    }
 
     int64_t t0 = papp_time_us(), last_t = t0;
     float spin = 0.f;
@@ -1192,6 +1586,7 @@ int main(int argc, char **argv)
         pad_input(&ps);
         if (s_play_at && papp_time_us() >= s_play_at)
             play_index(s_sel);
+        dispatch_jobs();
 
         int64_t now = papp_time_us();
         float dt = (float)(now - last_t) * 1e-6f;

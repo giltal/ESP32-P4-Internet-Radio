@@ -37,22 +37,22 @@ static volatile bool s_busy;
 const char *weather_text(int code)
 {
     switch (code) {
-    case 0: return "בהיר";
-    case 1: return "בהיר ברובו";
-    case 2: return "מעונן חלקית";
-    case 3: return "מעונן";
-    case 45: case 48: return "ערפל";
-    case 51: case 53: case 55: case 56: case 57: return "טפטוף";
-    case 61: return "גשם קל";
-    case 63: return "גשם";
-    case 65: return "גשם חזק";
-    case 66: case 67: return "גשם קופא";
-    case 71: case 73: case 75: case 77: return "שלג";
-    case 80: case 81: return "ממטרים";
-    case 82: return "ממטרים חזקים";
-    case 85: case 86: return "ממטרי שלג";
-    case 95: return "סופת רעמים";
-    case 96: case 99: return "סופת רעמים וברד";
+    case 0: return TR("בהיר", "Clear");
+    case 1: return TR("בהיר ברובו", "Mostly clear");
+    case 2: return TR("מעונן חלקית", "Partly cloudy");
+    case 3: return TR("מעונן", "Cloudy");
+    case 45: case 48: return TR("ערפל", "Fog");
+    case 51: case 53: case 55: case 56: case 57: return TR("טפטוף", "Drizzle");
+    case 61: return TR("גשם קל", "Light rain");
+    case 63: return TR("גשם", "Rain");
+    case 65: return TR("גשם חזק", "Heavy rain");
+    case 66: case 67: return TR("גשם קופא", "Freezing rain");
+    case 71: case 73: case 75: case 77: return TR("שלג", "Snow");
+    case 80: case 81: return TR("ממטרים", "Showers");
+    case 82: return TR("ממטרים חזקים", "Heavy showers");
+    case 85: case 86: return TR("ממטרי שלג", "Snow showers");
+    case 95: return TR("סופת רעמים", "Thunderstorm");
+    case 96: case 99: return TR("סופת רעמים וברד", "Thunderstorm with hail");
     default: return "";
     }
 }
@@ -208,23 +208,6 @@ static void load_location(void)
     free(txt);
 }
 
-static void url_encode(const char *in, char *out, size_t cap)
-{
-    static const char hex[] = "0123456789ABCDEF";
-    size_t o = 0;
-    for (const unsigned char *p = (const unsigned char *)in; *p && o + 4 < cap; p++) {
-        if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') ||
-            *p == '-' || *p == '_' || *p == '.') {
-            out[o++] = (char)*p;
-        } else {
-            out[o++] = '%';
-            out[o++] = hex[*p >> 4];
-            out[o++] = hex[*p & 15];
-        }
-    }
-    out[o] = 0;
-}
-
 typedef struct {
     char name[64];
     double lat, lon;
@@ -238,7 +221,7 @@ static int search_nominatim(const char *enc, place_t *out)
      * request a second (a typed search is far below that) */
     char url[360];
     snprintf(url, sizeof(url), "https://nominatim.openstreetmap.org/search?q=%s"
-             "&format=jsonv2&limit=1&accept-language=he&featureType=settlement", enc);
+             "&format=jsonv2&limit=1&accept-language=%s&featureType=settlement", enc, g_en ? "en" : "he");
     bool reached;
     cJSON *root = get_json(url, &reached);
     if (!root)
@@ -291,7 +274,7 @@ static void do_search(const char *query)
         return;
     char enc[200];
     url_encode(q, enc, sizeof(enc));
-    set_status("מחפש…");
+    set_status(TR("מחפש…", "Searching…"));
 
     /* Nominatim (OpenStreetMap) knows every Israeli town, but it is HTTPS only and a TLS
      * session needs internal SRAM a playing stream (often HTTPS itself) leaves too little of.
@@ -302,9 +285,9 @@ static void do_search(const char *query)
     int r = -1, r_om = -2;
     bool tls = papp_mem_free_size(PAPP_MEM_FAST) >= TLS_SRAM;
     if (!tls) {
-        r_om = search_open_meteo(enc, "he", &p);
+        r_om = search_open_meteo(enc, g_en ? "en" : "he", &p);
         if (r_om != 1 && !s_quit)
-            r_om = search_open_meteo(enc, "en", &p);
+            r_om = search_open_meteo(enc, g_en ? "he" : "en", &p);
     }
     if (r_om != 1 && !s_quit) {
         player_status_t ps;
@@ -325,9 +308,9 @@ static void do_search(const char *query)
         if (resume && !s_quit)
             player_play(&ps.station);
         if (r != 1 && tls && !s_quit) {
-            r_om = search_open_meteo(enc, "he", &p);
+            r_om = search_open_meteo(enc, g_en ? "en" : "he", &p);
             if (r_om != 1 && !s_quit)
-                r_om = search_open_meteo(enc, "en", &p);
+                r_om = search_open_meteo(enc, g_en ? "he" : "en", &p);
         }
     }
     if (r_om == 1)
@@ -335,7 +318,7 @@ static void do_search(const char *query)
     else if (r != 1)
         r = (r == -1 && r_om != 0) ? -1 : 0;
     if (r != 1) {
-        set_status(r == -1 ? "אין חיבור לשירות החיפוש" : "העיר לא נמצאה");
+        set_status(r == -1 ? TR("אין חיבור לשירות החיפוש", "The search service is unreachable") : TR("העיר לא נמצאה", "City not found"));
         papp_log("radio3d: city search '%s': %s\n", q, r == -1 ? "unreachable" : "not found");
         return;
     }
@@ -348,7 +331,7 @@ static void do_search(const char *query)
     papp_log("radio3d: weather location %s (%.4f, %.4f)\n", p.name, p.lat, p.lon);
     set_status("");
     if (!fetch_forecast())
-        set_status("אין חיבור לשירות מזג האוויר");
+        set_status(TR("אין חיבור לשירות מזג האוויר", "The weather service is unreachable"));
 }
 
 static int weather_thread(void *arg)
@@ -369,7 +352,7 @@ static int weather_thread(void *arg)
             continue;
         }
         if (q[0])
-            set_status("אין חיבור Wi-Fi");
+            set_status(TR("אין חיבור Wi-Fi", "No Wi-Fi connection"));
         if (up && (s_kick || papp_time_us() >= next)) {
             s_kick = false;
             s_busy = true;
@@ -390,6 +373,8 @@ void weather_start(void)
     s_lock = papp_mutex_create(false);
     if (!s_lock)
         return;
+    if (g_en)
+        snprintf(s_place, sizeof(s_place), "Tel Aviv");   /* the default, until a city is chosen */
     load_location();
     snprintf(s_wx.place, sizeof(s_wx.place), "%s", s_place);
     papp_thread_cfg_t cfg = { .name = "weather", .stack_size = 12288, .prio = PAPP_PRIO_LOW, .core = 0,

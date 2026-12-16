@@ -420,11 +420,11 @@ static stream_result_t stream_once(uint32_t sess, const station_t *st, bool *rea
         if (!s) {
             papp_log("radio3d: %s -> %d\n", url, status);
             if (status == 404 || status == 403 || status == 410) {
-                status_set_state(sess, PLAYER_ERROR, status == 404 ? "השידור לא נמצא (404)" : "השרת חסם את הגישה");
+                status_set_state(sess, PLAYER_ERROR, status == 404 ? TR("השידור לא נמצא (404)", "Stream not found (404)") : TR("השרת חסם את הגישה", "The server refused access"));
                 return STREAM_FATAL;
             }
             if (status == PAPP_E_NOT_CONNECTED) {
-                status_set_state(sess, PLAYER_ERROR, "אין חיבור Wi-Fi");
+                status_set_state(sess, PLAYER_ERROR, TR("אין חיבור Wi-Fi", "No Wi-Fi connection"));
                 return STREAM_FATAL;
             }
             return STREAM_LOST;
@@ -443,11 +443,11 @@ static stream_result_t stream_once(uint32_t sess, const station_t *st, bool *rea
             buf[n] = 0;
             stream_close(s);
             if (strstr((char *)buf, "#EXT-X-")) {
-                status_set_state(sess, PLAYER_ERROR, "שידור HLS אינו נתמך");
+                status_set_state(sess, PLAYER_ERROR, TR("שידור HLS אינו נתמך", "HLS streams are not supported"));
                 return STREAM_FATAL;
             }
             if (!playlist_first_url((char *)buf, url, sizeof(url))) {
-                status_set_state(sess, PLAYER_ERROR, "רשימת השמעה ריקה");
+                status_set_state(sess, PLAYER_ERROR, TR("רשימת השמעה ריקה", "Empty playlist"));
                 return STREAM_FATAL;
             }
             papp_log("radio3d: playlist -> %s\n", url);
@@ -462,7 +462,7 @@ static stream_result_t stream_once(uint32_t sess, const station_t *st, bool *rea
         int type = pick_decoder(ctype, st->codec, buf, (size_t)peek);
         if (type == DEC_NONE) {
             stream_close(s);
-            status_set_state(sess, PLAYER_ERROR, "פורמט שמע לא נתמך");
+            status_set_state(sess, PLAYER_ERROR, TR("פורמט שמע לא נתמך", "Unsupported audio format"));
             return STREAM_FATAL;
         }
         const char *codec_name = type == DEC_AAC ? "AAC" : "MP3";
@@ -541,7 +541,7 @@ static stream_result_t stream_once(uint32_t sess, const station_t *st, bool *rea
         stream_close(s);
         return result;
     }
-    status_set_state(sess, PLAYER_ERROR, "רשימת השמעה מקוננת מדי");
+    status_set_state(sess, PLAYER_ERROR, TR("רשימת השמעה מקוננת מדי", "Playlist nested too deep"));
     return STREAM_FATAL;
 }
 
@@ -570,18 +570,18 @@ static int reader_thread(void *arg)
         int attempt = 0;
         while (sess == s_session && !s_quit) {
             if (net_state() != NET_UP) {     /* Wi-Fi still coming up */
-                status_set_state(sess, PLAYER_CONNECTING, net_state() == NET_DOWN ? "אין חיבור Wi-Fi" : NULL);
+                status_set_state(sess, PLAYER_CONNECTING, net_state() == NET_DOWN ? TR("אין חיבור Wi-Fi", "No Wi-Fi connection") : NULL);
                 wait_or_session(sess, 200);
                 continue;
             }
-            status_set_state(sess, PLAYER_CONNECTING, attempt ? "מתחבר מחדש…" : NULL);
+            status_set_state(sess, PLAYER_CONNECTING, attempt ? TR("מתחבר מחדש…", "Reconnecting…") : NULL);
             bool reached_audio = false;
             stream_result_t r = stream_once(sess, &st, &reached_audio);
             if (r == STREAM_CANCELLED || r == STREAM_FATAL || sess != s_session)
                 break;
             attempt = reached_audio ? 1 : attempt + 1;
             if (attempt > MAX_RETRIES) {
-                status_set_state(sess, PLAYER_ERROR, "אין חיבור לתחנה הזו");
+                status_set_state(sess, PLAYER_ERROR, TR("אין חיבור לתחנה הזו", "Cannot reach this station"));
                 break;
             }
             wait_or_session(sess, 500u * attempt * attempt);
@@ -654,7 +654,7 @@ static void decode_session(uint32_t sess)
     } else {
         aac = AACInitDecoder();
         if (!aac) {
-            status_set_state(sess, PLAYER_ERROR, "אין זיכרון למפענח");
+            status_set_state(sess, PLAYER_ERROR, TR("אין זיכרון למפענח", "No memory for the decoder"));
             return;
         }
     }
